@@ -1,0 +1,63 @@
+name: Check massage availability
+
+on:
+  schedule:
+    # Every 15 minutes (at 7, 22, 37 and 52 past; GitHub is slow and flaky
+    # exactly on the hour). Free and unlimited because the repo is public.
+    - cron: "7,22,37,52 * * * *"
+  workflow_dispatch:            # lets you run it by hand from the Actions tab
+    inputs:
+      mode:
+        description: "check = real run, test = buzz my phone, discover = save debug files"
+        type: choice
+        default: check
+        options: [check, test, discover]
+      months:
+        description: "Month numbers to watch (2 = February, 12 = December)"
+        default: "2"
+
+permissions:
+  contents: write               # lets the job save state.json back to the repo
+
+concurrency:
+  group: availability-checker   # never run two checks at once
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Playwright
+        run: |
+          pip install playwright
+          playwright install --with-deps chromium
+
+      - name: Run checker
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          MODE: ${{ github.event.inputs.mode || 'check' }}
+          TARGET_MONTHS: ${{ github.event.inputs.months || '2' }}
+        run: python check_availability.py
+
+      - name: Upload debug files
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug
+          path: debug/
+          if-no-files-found: ignore
+
+      - name: Save state
+        if: ${{ always() && (github.event.inputs.mode || 'check') == 'check' }}
+        run: |
+          git config user.name "checker-bot"
+          git config user.email "checker-bot@users.noreply.github.com"
+          git add state.json || true
+          git diff --cached --quiet || (git commit -m "update state" && git push)
