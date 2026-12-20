@@ -2,19 +2,19 @@ name: Check massage availability
 
 on:
   schedule:
-    # Every 15 minutes (at 7, 22, 37 and 52 past; GitHub is slow and flaky
-    # exactly on the hour). Free and unlimited because the repo is public.
-    - cron: "7,22,37,52 * * * *"
+    # Four checks a day, at about 7am, noon, 5pm and 9pm Pacific time.
+    # (GitHub uses UTC, so in summer daylight time these land an hour later.)
+    - cron: "7 1,5,15,20 * * *"
   workflow_dispatch:            # lets you run it by hand from the Actions tab
     inputs:
       mode:
-        description: "check = real run, test = buzz my phone, discover = save debug files"
+        description: "check = real run | resend = alert about everything open now | test = buzz my phone | discover = save debug files"
         type: choice
         default: check
-        options: [check, test, discover]
-      months:
-        description: "Month numbers to watch (2 = February, 12 = December)"
-        default: "2"
+        options: [check, resend, test, discover]
+      months_ahead:
+        description: "How many months ahead to look"
+        default: "3"
 
 permissions:
   contents: write               # lets the job save state.json back to the repo
@@ -43,7 +43,7 @@ jobs:
         env:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           MODE: ${{ github.event.inputs.mode || 'check' }}
-          TARGET_MONTHS: ${{ github.event.inputs.months || '2' }}
+          MONTHS_AHEAD: ${{ github.event.inputs.months_ahead || '3' }}
         run: python check_availability.py
 
       - name: Upload debug files
@@ -55,7 +55,7 @@ jobs:
           if-no-files-found: ignore
 
       - name: Save state
-        if: ${{ always() && (github.event.inputs.mode || 'check') == 'check' }}
+        if: ${{ always() && (github.event.inputs.mode || 'check') != 'test' && (github.event.inputs.mode || 'check') != 'discover' }}
         run: |
           git config user.name "checker-bot"
           git config user.email "checker-bot@users.noreply.github.com"
