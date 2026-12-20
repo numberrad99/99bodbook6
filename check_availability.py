@@ -1,20 +1,26 @@
 """
 Massage availability checker.
 
-Watches a Schedulista calendar (a standard jQuery UI datepicker) and sends ONE
-ntfy push when a Sunday within the next few months newly becomes bookable. The
-push lists every Sunday that is open right now. Nothing is sent when nothing is
-open, or when you have already been told about everything that is open.
+Watches a Schedulista calendar (a standard jQuery UI datepicker) and tells you,
+through ntfy, when the set of open Sundays changes:
+  * a Sunday newly opens            -> one push listing every open Sunday
+  * an announced Sunday disappears  -> one push saying which one(s) are gone
+  * every Friday at midday (Pacific) -> a short status ping, even if nothing is open
+Every message says which dates were searched. Otherwise it stays quiet.
+If the booking page ever stops looking the way this script expects, it fails
+loudly (a "BROKEN" alert) instead of quietly reporting that nothing is open.
 
 Environment variables
   NTFY_TOPIC     your ntfy channel name (stored as a GitHub secret)
-  MODE           check (default) | resend | test | discover
-                   check     alert only when a Sunday NEWLY opens
+  MODE           check (default) | resend | weekly | test | discover
+                   check     alert on changes (and send the Friday status ping)
                    resend    like check, but alert about everything open now
+                   weekly    like check, and also send the status ping right now
                    test      send a fake alert to confirm your phone buzzes
                    discover  scan, then save a screenshot, the page HTML and
                              network traffic into ./debug for troubleshooting
-  MONTHS_AHEAD   how far ahead to look, in months (default 3)
+  MONTHS_AHEAD   how far ahead to look, in months (default 3). The search
+                 runs through the END of that month (e.g. Dec 20 -> Mar 31).
 """
 import calendar
 import json
@@ -34,7 +40,7 @@ URL = ("https://www.schedulista.com/schedule/solbodywork/choose_time"
 
 NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "").strip()
 MODE = (os.environ.get("MODE") or "check").strip()
-VALID_MODES = {"check", "resend", "test", "discover"}
+VALID_MODES = {"check", "resend", "weekly", "test", "discover"}
 
 PACIFIC = ZoneInfo("America/Los_Angeles")   # the calendar's own time zone
 
@@ -48,10 +54,13 @@ def parse_months_ahead(raw):
 
 
 MONTHS_AHEAD = parse_months_ahead(os.environ.get("MONTHS_AHEAD"))
-TARGET_WEEKDAY = 6          # Monday=0 ... Sunday=6
+TARGET_WEEKDAY = 6          # Monday=0 ... Sunday=6 (the day you want to book)
 MAX_MONTH_CLICKS = 8        # safety stop; her calendar shows about 6 months
-ALERT_AFTER_FAILURES = 2    # failed runs in a row before a "broken" alert
-REMIND_EVERY = 12           # then remind every N failed runs
+ALERT_AFTER_FAILURES = 3    # failed checks in a row before a "broken" alert (~3 hours)
+REMIND_EVERY = 24           # then remind every N failed checks (~2 daytimes)
+WEEKLY_DAY = 4              # day of the weekly status ping: Monday=0 ... Sunday=6
+WEEKLY_HOUR = 12            # ...sent by the first check at or after this Pacific hour
+EXPECTED_WEEKLY_CHECKS = 84  # 12 scheduled checks a day x 7 days (see check.yml)
 
 STATE_FILE = Path("state.json")
 DEBUG_DIR = Path("debug")
@@ -83,8 +92,28 @@ JS_TITLE_CHANGED = ("old => document.querySelector("
                     "'#datepicker .ui-datepicker-title').innerText.trim() !== old")
 
 
+# Counts the day cells in the month on screen, for the layout check below.
+JS_LAYOUT = r"""() => {
+    const cells = [...document.querySelectorAll('#datepicker .ui-datepicker-calendar td')]
+        .filter(td => /^\d{1,2}$/.test(td.innerText.trim()));
+    const isOpen = td => td.getAttribute('data-handler') === 'selectDay';
+    const recognized = cells.filter(td =>
+        isOpen(td) ||
+        td.classList.contains('ui-state-disabled') ||
+        td.classList.contains('ui-datepicker-today') ||
+        td.classList.contains('ui-datepicker-current-day'));
+    return {total: cells.length,
+            recognized: recognized.length,
+            open: cells.filter(isOpen).length};
+}"""
+
+
 class RateLimited(Exception):
     pass
+
+
+class LayoutChanged(Exception):
+    """The calendar no longer looks the way this script expects."""
 
 
 # --------------------------------------------------------------------------
@@ -96,10 +125,21 @@ def add_months(d, n):
     return date(year, month, min(d.day, calendar.monthrange(year, month)[1]))
 
 
-def window():
-    """From today (Pacific time) to MONTHS_AHEAD months from today."""
-    start = datetime.now(PACIFIC).date()
-    return start, add_months(start, MONTHS_AHEAD)
+def month_end(d):
+    return date(d.year, d.month, calendar.monthrange(d.year, d.month)[1])
+
+
+def now_pacific():
+    return datetime.now(PACIFIC)
+
+
+def today_pacific():
+    return now_pacific().date()
+
+
+def window(today):
+    """From today through the end of the month MONTHS_AHEAD months from today."""
+    return today, month_end(add_months(today, MONTHS_AHEAD))
 
 
 def parse_title(title):
@@ -110,12 +150,30 @@ def parse_title(title):
     return None
 
 
-def format_day(d):
+def parse_dates(strings):
+    out = set()
+    for s in strings:
+        try:
+            out.add(date.fromisoformat(s))
+        except (TypeError, ValueError):
+            pass
+    return out
+
+
+def pretty(d):
+    return f"{d:%b} {d.day}"
+
+
+def day_label(d):
     return f"{d:%a %b} {d.day}"
 
 
+def period_line(start, end):
+    return f"Searched today ({pretty(start)}) through {pretty(end)}."
+
+
 # --------------------------------------------------------------------------
-# Notifications and saved state
+# Notifications
 # --------------------------------------------------------------------------
 def notify(title, message, priority="default"):
     if not NTFY_TOPIC:
@@ -128,25 +186,75 @@ def notify(title, message, priority="default"):
     urllib.request.urlopen(req, timeout=20)
 
 
-def send_alert(hits, new_dates):
-    """One message listing every open Sunday; new ones are tagged if mixed in."""
+def send_change_alert(hits, new, gone, start, end):
+    """One message covering Sundays that opened and/or disappeared."""
+    new_iso = {d.isoformat() for d in new}
+    opened, closed = bool(new), bool(gone)
     n = len(hits)
-    if n == 1:
-        title = f"Massage Sunday open: {format_day(hits[0])}"
+
+    if opened and not closed:
+        title = (f"Massage Sunday open: {day_label(hits[0])}" if n == 1
+                 else f"Massage: {n} Sundays open")
+        priority = "high"
+    elif closed and not opened:
+        title = (f"Massage: {day_label(gone[0])} no longer available"
+                 if len(gone) == 1
+                 else f"Massage: {len(gone)} Sundays no longer available")
+        priority = "default"
     else:
-        title = f"Massage: {n} Sundays open"
-    mixed = 0 < len(new_dates) < n
+        title = "Massage: Sundays changed"
+        priority = "high"
+
     lines = []
-    for d in hits:
-        tag = " (NEW)" if mixed and d.isoformat() in new_dates else ""
-        lines.append(f"{format_day(d)}{tag}")
-    notify(title, "\n".join(lines) + "\nTap to book.", "high")
+    if hits:
+        if closed:
+            lines.append("Open now:" if opened else "Still open:")
+        mixed = opened and len(new) < n          # tag NEW only when mixed with old
+        for d in hits:
+            tag = " (NEW)" if mixed and d.isoformat() in new_iso else ""
+            lines.append(day_label(d) + tag)
+    else:
+        lines.append("No Sundays open now.")
+    if closed:
+        lines.append("No longer available:")
+        lines.extend(day_label(d) for d in gone)
+    lines.append(period_line(start, end))
+    if hits:
+        lines.append("Tap to book.")
+    notify(title, "\n".join(lines), priority)
 
 
+def send_weekly(hits, start, end, state):
+    n = len(hits)
+    if n:
+        title = f"Weekly check: {n} Sunday{'s' if n != 1 else ''} open"
+        status = "Open: " + ", ".join(day_label(d) for d in hits) + "."
+    else:
+        title = "Weekly check: no Sunday open"
+        status = "No Sunday open."
+    body = "\n".join([
+        status,
+        period_line(start, end),
+        f"Checks this week: {state['week_ok']} ok, {state['week_fail']} failed "
+        f"({EXPECTED_WEEKLY_CHECKS} in a full week).",
+    ])
+    notify(title, body, "low")
+
+
+# --------------------------------------------------------------------------
+# Saved state (state.json is committed back to the repo after each run)
+# --------------------------------------------------------------------------
 def load_state():
-    if STATE_FILE.exists():
-        return json.loads(STATE_FILE.read_text())
-    return {"notified": [], "fail_streak": 0}
+    try:
+        state = json.loads(STATE_FILE.read_text()) if STATE_FILE.exists() else {}
+    except ValueError:
+        state = {}
+    state.setdefault("notified", [])      # Sundays we have already announced as open
+    state.setdefault("fail_streak", 0)    # failed runs in a row
+    state.setdefault("week_ok", 0)        # successful checks since the last weekly ping
+    state.setdefault("week_fail", 0)      # failed checks since the last weekly ping
+    state.setdefault("last_weekly", "")   # date the last weekly ping was sent
+    return state
 
 
 def save_state(state):
@@ -185,8 +293,42 @@ def read_open_days(page):
     for c in cells:
         if c["y"] is None or c["m"] is None or not c["d"]:
             continue
-        days.add(date(int(c["y"]), int(c["m"]) + 1, int(c["d"])))
+        try:
+            days.add(date(int(c["y"]), int(c["m"]) + 1, int(c["d"])))
+        except ValueError:
+            raise LayoutChanged(f"Unreadable date cell: {c}")
     return days
+
+
+def check_layout(page, title, month_days):
+    """Fail loudly, instead of quietly reporting 'nothing open', if the calendar
+    no longer looks the way this script expects. For the month on screen:
+      - the heading must be readable ("January 2027")
+      - the number of day cells must equal the days in that month
+      - every day cell must be recognisably open or closed
+      - every open cell must give a readable date in the month shown
+    """
+    shown = parse_title(title)
+    pretty_title = title.replace("\xa0", " ")
+    if shown is None:
+        raise LayoutChanged(f"Month heading not understood: {pretty_title!r}")
+    year, month = shown
+    counts = page.evaluate(JS_LAYOUT)
+    days_in_month = calendar.monthrange(year, month)[1]
+
+    problems = []
+    if counts["total"] != days_in_month:
+        problems.append(f"found {counts['total']} day cells, expected {days_in_month}")
+    unknown = counts["total"] - counts["recognized"]
+    if unknown > 0:
+        problems.append(f"{unknown} day cells are neither open nor closed")
+    if len(month_days) != counts["open"]:
+        problems.append(f"{counts['open']} open cells but "
+                        f"{len(month_days)} readable dates")
+    if any((d.year, d.month) != shown for d in month_days):
+        problems.append("open dates do not match the month shown")
+    if problems:
+        raise LayoutChanged(f"{pretty_title}: " + "; ".join(problems))
 
 
 def scan_calendar(page, last_month=None):
@@ -197,7 +339,9 @@ def scan_calendar(page, last_month=None):
     for _ in range(MAX_MONTH_CLICKS + 1):
         title = page.inner_text(TITLE).strip()
         months_seen.append(title)
-        open_days |= read_open_days(page)
+        month_days = read_open_days(page)
+        check_layout(page, title, month_days)
+        open_days |= month_days
 
         shown = parse_title(title)
         if last_month and shown and shown >= last_month:
@@ -236,6 +380,35 @@ def log_response(resp, net_log):
         net_log.append(entry)
 
 
+def scan_site(last_month):
+    """Open the booking page in a headless browser and read the calendar."""
+    net_log = []
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_context(
+            viewport={"width": 1280, "height": 1600}, locale="en-US"
+        ).new_page()
+        if MODE == "discover":
+            page.on("response", lambda r: log_response(r, net_log))
+        try:
+            page.goto(URL, wait_until="domcontentloaded", timeout=60000)
+            wait_for_calendar(page)
+            months_seen, open_days = scan_calendar(page, last_month)
+        except Exception:
+            try:
+                save_debug(page, "failure")
+            except Exception:
+                pass
+            browser.close()
+            raise
+        if MODE == "discover":
+            save_debug(page, "calendar")
+            DEBUG_DIR.mkdir(exist_ok=True)
+            (DEBUG_DIR / "network.json").write_text(json.dumps(net_log, indent=2))
+        browser.close()
+    return months_seen, open_days
+
+
 # --------------------------------------------------------------------------
 # Main flow
 # --------------------------------------------------------------------------
@@ -248,73 +421,77 @@ def run():
         print("Test notification sent.")
         return
 
-    start, end = window()
+    now = now_pacific()
+    today = now.date()
+    start, end = window(today)
     print(f"Looking at Sundays from {start} to {end}.")
     state = load_state()
-    net_log = []
-    with sync_playwright() as p:
-        browser = p.chromium.launch()
-        page = browser.new_context(
-            viewport={"width": 1280, "height": 1600}, locale="en-US"
-        ).new_page()
-        if MODE == "discover":
-            page.on("response", lambda r: log_response(r, net_log))
 
-        try:
-            page.goto(URL, wait_until="domcontentloaded", timeout=60000)
-            wait_for_calendar(page)
-            months_seen, open_days = scan_calendar(page, (end.year, end.month))
-        except Exception:
-            try:
-                save_debug(page, "failure")
-            except Exception:
-                pass
-            browser.close()
-            raise
-
-        if MODE == "discover":
-            save_debug(page, "calendar")
-            DEBUG_DIR.mkdir(exist_ok=True)
-            (DEBUG_DIR / "network.json").write_text(json.dumps(net_log, indent=2))
-        browser.close()
-
+    months_seen, open_days = scan_site((end.year, end.month))
     hits = pick_hits(open_days, start, end)
-    hit_iso = [d.isoformat() for d in hits]
     print(f"Months scanned: {months_seen}")
     print(f"All open days: {sorted(d.isoformat() for d in open_days)}")
-    print(f"Open Sundays in window: {hit_iso}")
+    print(f"Open Sundays in window: {[d.isoformat() for d in hits]}")
 
     if MODE == "discover":
         print("Discover mode: no alerts sent, state unchanged.")
         return
 
-    already = set() if MODE == "resend" else set(state["notified"])
-    new = {h for h in hit_iso if h not in already}
-    if new:
-        send_alert(hits, new)
-        print(f"Alert sent. Newly open: {sorted(new)}")
-    else:
-        print("Nothing new, no alert sent.")
+    # Sundays we announced earlier that are still in the future but no longer open.
+    # (Dates that are today or already past just expired, so they are not reported.)
+    hit_set = set(hits)
+    gone = sorted(d for d in parse_dates(state["notified"])
+                  if start < d <= end and d not in hit_set)
+    # Sundays that are open now but have not been announced yet.
+    announced = set() if MODE == "resend" else set(state["notified"])
+    new = [d for d in hits if d.isoformat() not in announced]
 
-    state["notified"] = hit_iso   # forget closed dates so a reopening alerts again
+    if new or gone:
+        send_change_alert(hits, new, gone, start, end)
+        print(f"Alert sent. Newly open: {[d.isoformat() for d in new]}; "
+              f"no longer available: {[d.isoformat() for d in gone]}")
+    else:
+        print("Nothing changed, no alert sent.")
+
+    # Save before the weekly ping, so a failure there cannot repeat the alert above.
+    state["notified"] = [d.isoformat() for d in hits]
     state["fail_streak"] = 0
+    state["week_ok"] += 1
     save_state(state)
 
+    due = (today.weekday() == WEEKLY_DAY and now.hour >= WEEKLY_HOUR
+           and state["last_weekly"] != today.isoformat())
+    if due or MODE == "weekly":
+        send_weekly(hits, start, end, state)
+        print("Weekly status ping sent.")
+        if due:                       # a manual 'weekly' test leaves the counters alone
+            state["week_ok"] = 0
+            state["week_fail"] = 0
+            state["last_weekly"] = today.isoformat()
+            save_state(state)
 
-if __name__ == "__main__":
+
+def main():
     try:
         run()
     except Exception as e:
         traceback.print_exc()
         state = load_state()
-        streak = state.get("fail_streak", 0) + 1
+        streak = state["fail_streak"] + 1
         state["fail_streak"] = streak
+        state["week_fail"] += 1
         if streak == ALERT_AFTER_FAILURES or (
                 streak > ALERT_AFTER_FAILURES and streak % REMIND_EVERY == 0):
             try:
+                start, end = window(today_pacific())
                 notify("Massage checker BROKEN",
-                       f"{streak} failed runs in a row. {type(e).__name__}: {e}"[:300])
+                       f"{streak} failed checks in a row. {period_line(start, end)}\n"
+                       f"{type(e).__name__}: {e}"[:300])
             except Exception:
                 pass
         save_state(state)
         sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
