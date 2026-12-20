@@ -1,25 +1,30 @@
 """
 Massage availability checker.
 
-Watches a Schedulista calendar (a standard jQuery UI datepicker) and sends an
-ntfy push when a Sunday in the target month(s) becomes bookable.
+Watches a Schedulista calendar (a standard jQuery UI datepicker) and sends ONE
+ntfy push when a Sunday within the next few months newly becomes bookable. The
+push lists every Sunday that is open right now. Nothing is sent when nothing is
+open, or when you have already been told about everything that is open.
 
 Environment variables
   NTFY_TOPIC     your ntfy channel name (stored as a GitHub secret)
-  MODE           check (default) | test | discover
-                   check     look for open Sundays, alert on NEW ones
+  MODE           check (default) | resend | test | discover
+                   check     alert only when a Sunday NEWLY opens
+                   resend    like check, but alert about everything open now
                    test      send a fake alert to confirm your phone buzzes
                    discover  scan, then save a screenshot, the page HTML and
                              network traffic into ./debug for troubleshooting
-  TARGET_MONTHS  comma-separated month numbers, default "2" (February)
+  MONTHS_AHEAD   how far ahead to look, in months (default 3)
 """
+import calendar
 import json
 import os
 import sys
 import traceback
 import urllib.request
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from playwright.sync_api import TimeoutError as PWTimeout
 from playwright.sync_api import sync_playwright
@@ -29,21 +34,31 @@ URL = ("https://www.schedulista.com/schedule/solbodywork/choose_time"
 
 NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "").strip()
 MODE = (os.environ.get("MODE") or "check").strip()
+VALID_MODES = {"check", "resend", "test", "discover"}
+
+PACIFIC = ZoneInfo("America/Los_Angeles")   # the calendar's own time zone
 
 
-def parse_months(raw):
-    months = {int(x) for x in (raw or "").replace(" ", "").split(",") if x.isdigit()}
-    return {m for m in months if 1 <= m <= 12} or {2}
+def parse_months_ahead(raw):
+    try:
+        n = int((raw or "").strip())
+    except ValueError:
+        return 3
+    return n if 1 <= n <= 6 else 3
 
 
-TARGET_MONTHS = parse_months(os.environ.get("TARGET_MONTHS"))
+MONTHS_AHEAD = parse_months_ahead(os.environ.get("MONTHS_AHEAD"))
 TARGET_WEEKDAY = 6          # Monday=0 ... Sunday=6
 MAX_MONTH_CLICKS = 8        # safety stop; her calendar shows about 6 months
-ALERT_AFTER_FAILURES = 3    # failed runs in a row before a "broken" alert
-REMIND_EVERY = 24           # then remind every N failed runs
+ALERT_AFTER_FAILURES = 2    # failed runs in a row before a "broken" alert
+REMIND_EVERY = 12           # then remind every N failed runs
 
 STATE_FILE = Path("state.json")
 DEBUG_DIR = Path("debug")
+
+MONTH_NUMBERS = {name: i for i, name in enumerate(
+    ["January", "February", "March", "April", "May", "June", "July",
+     "August", "September", "October", "November", "December"], start=1)}
 
 # ---------------------------------------------------------------------------
 # Selectors, taken from the real page's markup (jQuery UI datepicker).
@@ -73,6 +88,33 @@ class RateLimited(Exception):
 
 
 # --------------------------------------------------------------------------
+# Dates
+# --------------------------------------------------------------------------
+def add_months(d, n):
+    y, m = divmod(d.month - 1 + n, 12)
+    year, month = d.year + y, m + 1
+    return date(year, month, min(d.day, calendar.monthrange(year, month)[1]))
+
+
+def window():
+    """From today (Pacific time) to MONTHS_AHEAD months from today."""
+    start = datetime.now(PACIFIC).date()
+    return start, add_months(start, MONTHS_AHEAD)
+
+
+def parse_title(title):
+    """'January 2027' -> (2027, 1), or None if it doesn't look like that."""
+    parts = title.split()
+    if len(parts) == 2 and parts[0] in MONTH_NUMBERS and parts[1].isdigit():
+        return int(parts[1]), MONTH_NUMBERS[parts[0]]
+    return None
+
+
+def format_day(d):
+    return f"{d:%a %b} {d.day}"
+
+
+# --------------------------------------------------------------------------
 # Notifications and saved state
 # --------------------------------------------------------------------------
 def notify(title, message, priority="default"):
@@ -84,6 +126,21 @@ def notify(title, message, priority="default"):
         headers={"Title": title, "Priority": priority, "Click": URL},
     )
     urllib.request.urlopen(req, timeout=20)
+
+
+def send_alert(hits, new_dates):
+    """One message listing every open Sunday; new ones are tagged if mixed in."""
+    n = len(hits)
+    if n == 1:
+        title = f"Massage Sunday open: {format_day(hits[0])}"
+    else:
+        title = f"Massage: {n} Sundays open"
+    mixed = 0 < len(new_dates) < n
+    lines = []
+    for d in hits:
+        tag = " (NEW)" if mixed and d.isoformat() in new_dates else ""
+        lines.append(f"{format_day(d)}{tag}")
+    notify(title, "\n".join(lines) + "\nTap to book.", "high")
 
 
 def load_state():
@@ -132,8 +189,9 @@ def read_open_days(page):
     return days
 
 
-def scan_calendar(page):
-    """Walk forward month by month until the next arrow is greyed out."""
+def scan_calendar(page, last_month=None):
+    """Walk forward month by month. Stops after `last_month` (a (year, month)
+    tuple) is read, or when the next arrow is greyed out."""
     open_days = set()
     months_seen = []
     for _ in range(MAX_MONTH_CLICKS + 1):
@@ -141,6 +199,9 @@ def scan_calendar(page):
         months_seen.append(title)
         open_days |= read_open_days(page)
 
+        shown = parse_title(title)
+        if last_month and shown and shown >= last_month:
+            break
         next_btn = page.locator(NEXT)
         if "ui-state-disabled" in (next_btn.get_attribute("class") or ""):
             break
@@ -151,9 +212,9 @@ def scan_calendar(page):
     return months_seen, open_days
 
 
-def pick_hits(open_days):
+def pick_hits(open_days, start, end):
     return sorted(d for d in open_days
-                  if d.weekday() == TARGET_WEEKDAY and d.month in TARGET_MONTHS)
+                  if d.weekday() == TARGET_WEEKDAY and start <= d <= end)
 
 
 # --------------------------------------------------------------------------
@@ -179,11 +240,16 @@ def log_response(resp, net_log):
 # Main flow
 # --------------------------------------------------------------------------
 def run():
+    if MODE not in VALID_MODES:
+        raise ValueError(f"Unknown MODE '{MODE}'. Use one of: {sorted(VALID_MODES)}")
+
     if MODE == "test":
         notify("Massage checker TEST", "If this buzzed your phone, alerts work.", "high")
         print("Test notification sent.")
         return
 
+    start, end = window()
+    print(f"Looking at Sundays from {start} to {end}.")
     state = load_state()
     net_log = []
     with sync_playwright() as p:
@@ -197,7 +263,7 @@ def run():
         try:
             page.goto(URL, wait_until="domcontentloaded", timeout=60000)
             wait_for_calendar(page)
-            months_seen, open_days = scan_calendar(page)
+            months_seen, open_days = scan_calendar(page, (end.year, end.month))
         except Exception:
             try:
                 save_debug(page, "failure")
@@ -212,23 +278,25 @@ def run():
             (DEBUG_DIR / "network.json").write_text(json.dumps(net_log, indent=2))
         browser.close()
 
-    hits = [d.isoformat() for d in pick_hits(open_days)]
+    hits = pick_hits(open_days, start, end)
+    hit_iso = [d.isoformat() for d in hits]
     print(f"Months scanned: {months_seen}")
     print(f"All open days: {sorted(d.isoformat() for d in open_days)}")
-    print(f"Open target Sundays: {hits}")
+    print(f"Open Sundays in window: {hit_iso}")
 
     if MODE == "discover":
         print("Discover mode: no alerts sent, state unchanged.")
         return
 
-    new = [h for h in hits if h not in state["notified"]]
+    already = set() if MODE == "resend" else set(state["notified"])
+    new = {h for h in hit_iso if h not in already}
     if new:
-        nice = ", ".join(f"{date.fromisoformat(h):%a %b} {date.fromisoformat(h).day}"
-                         for h in new)
-        notify("Massage Sunday open!", f"Newly open: {nice}. Tap to book.", "high")
-        print(f"Alert sent for: {new}")
+        send_alert(hits, new)
+        print(f"Alert sent. Newly open: {sorted(new)}")
+    else:
+        print("Nothing new, no alert sent.")
 
-    state["notified"] = hits    # forget closed dates so a reopening alerts again
+    state["notified"] = hit_iso   # forget closed dates so a reopening alerts again
     state["fail_streak"] = 0
     save_state(state)
 
