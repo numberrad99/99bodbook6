@@ -62,6 +62,10 @@ WEEKLY_DAY = 4              # day of the weekly status ping: Monday=0 ... Sunday
 WEEKLY_HOUR = 12            # ...sent by the first check at or after this Pacific hour
 EXPECTED_WEEKLY_CHECKS = 84  # 12 scheduled checks a day x 7 days (see check.yml)
 
+# One-off dates to watch IN ADDITION to every Sunday (YYYY-MM-DD).
+# Add or delete dates here. A date that has passed is ignored automatically.
+EXTRA_DATE_STRINGS = ["2026-12-23", "2026-12-30"]
+
 STATE_FILE = Path("state.json")
 DEBUG_DIR = Path("debug")
 
@@ -168,8 +172,22 @@ def day_label(d):
     return f"{d:%a %b} {d.day}"
 
 
+def upcoming_extras(start, end):
+    """The one-off extra dates that are still ahead of us."""
+    return sorted(d for d in parse_dates(EXTRA_DATE_STRINGS) if start <= d <= end)
+
+
+def unit(dates):
+    """'Sunday' when every date is a Sunday, otherwise the generic 'date'."""
+    return "Sunday" if all(d.weekday() == TARGET_WEEKDAY for d in dates) else "date"
+
+
 def period_line(start, end):
-    return f"Searched today ({pretty(start)}) through {pretty(end)}."
+    line = f"Searched today ({pretty(start)}) through {pretty(end)}."
+    extras = upcoming_extras(start, end)
+    if extras:
+        line += " Also watching " + ", ".join(day_label(d) for d in extras) + "."
+    return line
 
 
 # --------------------------------------------------------------------------
@@ -193,13 +211,13 @@ def send_change_alert(hits, new, gone, start, end):
     n = len(hits)
 
     if opened and not closed:
-        title = (f"Massage Sunday open: {day_label(hits[0])}" if n == 1
-                 else f"Massage: {n} Sundays open")
+        title = (f"Massage {unit(hits)} open: {day_label(hits[0])}" if n == 1
+                 else f"Massage: {n} {unit(hits)}s open")
         priority = "high"
     elif closed and not opened:
         title = (f"Massage: {day_label(gone[0])} no longer available"
                  if len(gone) == 1
-                 else f"Massage: {len(gone)} Sundays no longer available")
+                 else f"Massage: {len(gone)} {unit(gone)}s no longer available")
         priority = "default"
     else:
         title = "Massage: Sundays changed"
@@ -214,7 +232,8 @@ def send_change_alert(hits, new, gone, start, end):
             tag = " (NEW)" if mixed and d.isoformat() in new_iso else ""
             lines.append(day_label(d) + tag)
     else:
-        lines.append("No Sundays open now.")
+        lines.append("Nothing open now." if upcoming_extras(start, end)
+                     else "No Sundays open now.")
     if closed:
         lines.append("No longer available:")
         lines.extend(day_label(d) for d in gone)
@@ -226,9 +245,13 @@ def send_change_alert(hits, new, gone, start, end):
 
 def send_weekly(hits, start, end, state):
     n = len(hits)
+    extras_on = bool(upcoming_extras(start, end))
     if n:
-        title = f"Weekly check: {n} Sunday{'s' if n != 1 else ''} open"
+        title = f"Weekly check: {n} {unit(hits)}{'s' if n != 1 else ''} open"
         status = "Open: " + ", ".join(day_label(d) for d in hits) + "."
+    elif extras_on:
+        title = "Weekly check: nothing open"
+        status = "Nothing open."
     else:
         title = "Weekly check: no Sunday open"
         status = "No Sunday open."
@@ -357,8 +380,10 @@ def scan_calendar(page, last_month=None):
 
 
 def pick_hits(open_days, start, end):
+    extras = parse_dates(EXTRA_DATE_STRINGS)
     return sorted(d for d in open_days
-                  if d.weekday() == TARGET_WEEKDAY and start <= d <= end)
+                  if (d.weekday() == TARGET_WEEKDAY or d in extras)
+                  and start <= d <= end)
 
 
 # --------------------------------------------------------------------------
