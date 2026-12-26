@@ -64,7 +64,7 @@ EXPECTED_WEEKLY_CHECKS = 84  # 12 scheduled checks a day x 7 days (see check.yml
 
 # One-off dates to watch IN ADDITION to every Sunday (YYYY-MM-DD).
 # Add or delete dates here. A date that has passed is ignored automatically.
-EXTRA_DATE_STRINGS = ["2026-12-23", "2026-12-30"]
+EXTRA_DATE_STRINGS = ["2026-12-29", "2026-12-30"]
 
 STATE_FILE = Path("state.json")
 DEBUG_DIR = Path("debug")
